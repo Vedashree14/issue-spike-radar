@@ -1,0 +1,69 @@
+# ── Secrets & environment ────────────────────────────────────────────────────
+.env
+*.env
+.env.local
+.env.*.local
+
+# ── Spec / design docs (internal, not for public repo) ───────────────────────
+.kiro/specs/**/requirements.md
+.kiro/specs/**/design.md
+.kiro/specs/**/tasks.md
+.kiro/
+
+# ── Reports and shared research output ───────────────────────────────────────
+reports/
+shared/
+
+# ── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+pip-wheel-metadata/
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+.env/
+ENV/
+
+# ── Testing & coverage ────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+*.cover
+coverage.xml
+nosetests.xml
+test-results/
+
+# ── Spark / Java ─────────────────────────────────────────────────────────────
+derby.log
+metastore_db/
+spark-warehouse/
+
+# ── Docker volumes & local data ───────────────────────────────────────────────
+db/.gitkeep
+pgdata/
+
+# ── IDE & OS ─────────────────────────────────────────────────────────────────
+.vscode/settings.json
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ── Checkpoints (Spark streaming state — machine-specific) ───────────────────
+/tmp/checkpoints/
+checkpoints/
