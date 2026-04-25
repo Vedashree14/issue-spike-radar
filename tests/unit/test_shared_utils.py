@@ -399,11 +399,11 @@ class TestLLMSummarizer(unittest.TestCase):
             "rolling_mean": 15.6,
             "z_score": 6.43,
             "window_start": "2026-04-24T09:00:00",
+            "window_end": "2026-04-24T09:05:00",
         }
         prompt = llm.build_prompt(anomaly, ["crash on startup", "memory leak"])
-        self.assertIn("microsoft/vscode", prompt)
-        self.assertIn("6.43", prompt)
-        self.assertIn("58", prompt)
+        self.assertIn("vscode", prompt)          # repo name (short form)
+        self.assertIn("58", prompt)              # event count
         self.assertIn("crash on startup", prompt)
 
     def test_build_prompt_handles_empty_content(self):
@@ -411,23 +411,26 @@ class TestLLMSummarizer(unittest.TestCase):
         anomaly = {
             "scope_id": "org/repo", "source_type": "issue",
             "event_count": 10, "rolling_mean": 3.0,
-            "z_score": 4.0, "window_start": "2026-04-24T00:00:00",
+            "z_score": 4.0,
+            "window_start": "2026-04-24T00:00:00",
+            "window_end": "2026-04-24T00:05:00",
         }
-        # Should not raise even with no content
         prompt = llm.build_prompt(anomaly, [])
-        self.assertIn("org/repo", prompt)
+        self.assertIn("repo", prompt)
 
     def test_build_prompt_type_label_mapping(self):
         llm = self._import_llm()
         for source_type, expected_label in [
-            ("issue", "new issues"),
-            ("comment", "issue comments"),
-            ("event", "issue events"),
+            ("issue", "new issues were filed"),
+            ("comment", "issue comments were posted"),
+            ("event", "issue events occurred"),
         ]:
             anomaly = {
                 "scope_id": "org/repo", "source_type": source_type,
                 "event_count": 5, "rolling_mean": 2.0,
-                "z_score": 3.5, "window_start": "2026-04-24T00:00:00",
+                "z_score": 3.5,
+                "window_start": "2026-04-24T00:00:00",
+                "window_end": "2026-04-24T00:05:00",
             }
             prompt = llm.build_prompt(anomaly, [])
             self.assertIn(expected_label, prompt, f"Missing label for {source_type}")

@@ -1,4 +1,6 @@
 pyspark==3.5.0
+numpy>=1.24.0
 nltk>=3.8.0
 spacy>=3.7.0
 confluent-kafka>=2.3.0
+psycopg2-binary>=2.9.0

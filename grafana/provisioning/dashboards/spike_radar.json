@@ -154,7 +154,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS total FROM anomalies WHERE detected_at::timestamptz >= NOW() - INTERVAL '30 days'",
+          "rawSql": "SELECT COUNT(*) AS total FROM anomalies WHERE detected_at::timestamptz >= $__timeFrom()::timestamptz AND detected_at::timestamptz <= $__timeTo()::timestamptz",
           "refId": "A"
         }
       ],
@@ -467,11 +467,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT TO_CHAR(detected_at::timestamptz, 'YYYY-MM-DD HH24:MI') AS detected_at, scope_id AS repository, source_type AS type, event_count AS events, ROUND(rolling_mean::numeric,1) AS \"normal avg\", ROUND(rolling_std::numeric,1) AS \"normal std\", ROUND(z_score::numeric,2) AS z_score, severity, CASE WHEN source_type='issue' THEN 'Burst of new bug reports' WHEN source_type='comment' THEN 'Burst of developer discussion' ELSE 'Burst of repo actions' END AS what_happened, 'Click' AS investigate FROM anomalies WHERE detected_at::timestamptz >= NOW() - INTERVAL '30 days' ORDER BY detected_at DESC LIMIT 50",
+          "rawSql": "SELECT\n  TO_CHAR(a.detected_at::timestamptz, 'YYYY-MM-DD HH24:MI') AS detected_at,\n  a.scope_id AS repository,\n  a.source_type AS type,\n  a.event_count AS events,\n  ROUND(a.rolling_mean::numeric,1) AS \"normal avg\",\n  ROUND(a.z_score::numeric,2) AS z_score,\n  a.severity,\n  CASE\n    WHEN a.source_type = 'issue'   THEN 'New bug reports'\n    WHEN a.source_type = 'comment' THEN 'Developer discussion'\n    ELSE                                'Repo activity'\n  END AS activity_type,\n  CASE\n    WHEN a.source_type IN ('issue', 'comment') THEN\n      COALESCE(\n        (\n          WITH top_cluster AS (\n            SELECT c.cluster_id, c.cluster_label, COUNT(ne.record_id) AS cnt\n            FROM normalized_events ne\n            JOIN cluster_members cm ON cm.record_id = ne.record_id\n            JOIN clusters c ON c.cluster_id = cm.cluster_id\n            WHERE ne.scope_id = a.scope_id\n              AND ne.source_type = a.source_type\n              AND ne.created_at >= a.window_start::timestamptz\n              AND ne.created_at <= a.window_end::timestamptz\n              AND LENGTH(c.representative_text) > 30\n              AND c.representative_text NOT SIMILAR TO\n                  '%(labeled|assigned|subscribed|mentioned|unassigned|unlabeled|milestoned|renamed|closed|referenced|unsubscribed|reopened|locked|pinned)%'\n            GROUP BY c.cluster_id, c.cluster_label\n            ORDER BY cnt DESC\n            LIMIT 1\n          )\n          SELECT\n            CASE\n              -- Use LLM-generated label if available\n              WHEN tc.cluster_label IS NOT NULL THEN tc.cluster_label\n              -- Otherwise show up to 3 sample titles from cluster members\n              ELSE (\n                SELECT STRING_AGG(DISTINCT display_text, ' | ')\n                FROM (\n                  SELECT LEFT(\n                    CASE WHEN ne2.title IS NOT NULL AND LENGTH(ne2.title) > 5\n                         THEN ne2.title\n                         ELSE INITCAP(ne2.normalized_text)\n                    END, 65) AS display_text\n                  FROM cluster_members cm2\n                  JOIN normalized_events ne2 ON ne2.record_id = cm2.record_id\n                  WHERE cm2.cluster_id = tc.cluster_id\n                    AND LENGTH(COALESCE(ne2.title, ne2.normalized_text)) > 5\n                    AND COALESCE(ne2.title, ne2.normalized_text) NOT SIMILAR TO '%(DISABLED|test_)%'\n                  LIMIT 3\n                ) t\n              )\n            END\n          FROM top_cluster tc\n        ),\n        'No cluster data for this window'\n      )\n    ELSE\n      COALESCE(\n        (\n          SELECT 'Surge in: ' || STRING_AGG(event_type || ' (' || cnt || 'x)', ', ' ORDER BY cnt DESC)\n          FROM (\n            SELECT ne.normalized_text AS event_type, COUNT(*) AS cnt\n            FROM normalized_events ne\n            WHERE ne.scope_id = a.scope_id\n              AND ne.source_type = 'event'\n              AND ne.created_at >= a.window_start::timestamptz\n              AND ne.created_at <= a.window_end::timestamptz\n              AND ne.normalized_text != ''\n            GROUP BY ne.normalized_text\n            ORDER BY cnt DESC\n            LIMIT 4\n          ) top_events\n        ),\n        'Mixed repo activity'\n      )\n  END AS dominant_topic,\n  'Click' AS investigate\nFROM anomalies a\nWHERE a.detected_at::timestamptz >= $__timeFrom()::timestamptz\n  AND a.detected_at::timestamptz <= $__timeTo()::timestamptz\nORDER BY a.z_score DESC\nLIMIT 50",
           "refId": "A"
         }
       ],
-      "title": "Spike Alert Feed - Click investigate to view on GitHub",
+      "title": "Spike Alert Feed",
       "type": "table"
     },
     {
@@ -598,7 +598,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT TO_CHAR(generated_at, 'YYYY-MM-DD HH24:MI') AS generated_at, scope_id AS repository, source_type AS type, event_count AS events, ROUND(z_score::numeric,2) AS z_score, severity, summary AS \"AI Summary\" FROM llm_summaries WHERE $__timeFilter(generated_at) ORDER BY generated_at DESC LIMIT 20",
+          "rawSql": "SELECT TO_CHAR(l.generated_at, 'YYYY-MM-DD HH24:MI') AS generated_at, l.scope_id AS repository, l.source_type AS type, l.event_count AS events, ROUND(l.z_score::numeric,2) AS z_score, l.severity, l.summary AS \"AI Summary\" FROM llm_summaries l JOIN anomalies a ON a.id = l.anomaly_id WHERE a.detected_at::timestamptz >= $__timeFrom()::timestamptz   AND a.detected_at::timestamptz <= $__timeTo()::timestamptz ORDER BY l.generated_at DESC LIMIT 20",
           "refId": "A"
         }
       ],
@@ -678,11 +678,92 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT source_name AS repository, TO_CHAR(window_start::timestamptz,'MM-DD HH24:MI') AS window_start, record_count AS events, ROUND(spike_score::numeric,2) AS spike_score FROM source_metrics WHERE spike_score > 0 AND window_start::timestamptz >= NOW() - INTERVAL '30 days' ORDER BY window_start DESC LIMIT 60",
+          "rawSql": "SELECT source_name AS repository, TO_CHAR(window_start::timestamptz,'MM-DD HH24:MI') AS window_start, record_count AS events, ROUND(spike_score::numeric,2) AS spike_score FROM source_metrics WHERE spike_score > 0 AND window_start::timestamptz >= $__timeFrom()::timestamptz AND window_start::timestamptz <= $__timeTo()::timestamptz ORDER BY spike_score DESC LIMIT 60",
           "refId": "A"
         }
       ],
-      "title": "5-Minute Spike Windows",
+      "title": "5-Minute Spike Windows (z-score = spike intensity)",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "PCC52D03280B7034C"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "members"
+            },
+            "properties": [
+              {
+                "id": "custom.displayMode",
+                "value": "color-background"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "transparent",
+                      "value": null
+                    },
+                    {
+                      "color": "#5794F2",
+                      "value": 2
+                    },
+                    {
+                      "color": "#73BF69",
+                      "value": 5
+                    },
+                    {
+                      "color": "#FF9830",
+                      "value": 10
+                    },
+                    {
+                      "color": "#F2495C",
+                      "value": 20
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 52
+      },
+      "id": 11,
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": true,
+            "displayName": "members"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "PCC52D03280B7034C"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  c.source_scope AS repository,\n  c.member_count AS members,\n  ROUND((c.member_count * 100.0 / NULLIF(SUM(c.member_count) OVER (PARTITION BY c.source_scope), 0))::numeric, 1) AS \"pct of repo\",\n  CASE\n    WHEN c.cluster_label IS NOT NULL THEN c.cluster_label\n    ELSE\n      COALESCE(\n        (\n          SELECT STRING_AGG(DISTINCT display_text, ' | ')\n          FROM (\n            SELECT LEFT(\n              CASE WHEN ne.title IS NOT NULL AND LENGTH(ne.title) > 5\n                   THEN ne.title\n                   ELSE INITCAP(ne.normalized_text)\n              END, 65) AS display_text\n            FROM cluster_members cm\n            JOIN normalized_events ne ON ne.record_id = cm.record_id\n            WHERE cm.cluster_id = c.cluster_id\n              AND LENGTH(COALESCE(ne.title, ne.normalized_text)) > 5\n              AND COALESCE(ne.title, ne.normalized_text) NOT SIMILAR TO '%(DISABLED|test_[a-z]|BUG [0-9])%'\n            LIMIT 3\n          ) t\n        ),\n        LEFT(c.representative_text, 100)\n      )\n  END AS topic,\n  TO_CHAR(c.first_seen::timestamptz, 'MM-DD HH24:MI') AS first_seen,\n  TO_CHAR(c.last_seen::timestamptz, 'MM-DD HH24:MI') AS last_seen\nFROM clusters c\nWHERE c.last_seen::timestamptz >= $__timeFrom()::timestamptz\n  AND c.last_seen::timestamptz <= $__timeTo()::timestamptz\n  AND c.member_count >= 5\n  AND LENGTH(c.representative_text) > 15\n  AND c.representative_text NOT SIMILAR TO\n      '%(labeled|assigned|subscribed|mentioned|unassigned|unlabeled|milestoned|renamed|closed|referenced|unsubscribed|reopened|locked|pinned|satisfied|href)%'\nORDER BY c.member_count DESC\nLIMIT 50",
+          "refId": "A"
+        }
+      ],
+      "title": "Topic Clusters",
       "type": "table"
     }
   ],

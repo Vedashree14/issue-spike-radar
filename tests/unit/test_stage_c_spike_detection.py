@@ -37,6 +37,7 @@ def _stub_modules():
         "nltk.corpus": MagicMock(),
         "spacy": MagicMock(),
         "confluent_kafka": MagicMock(),
+        "psycopg2": MagicMock(),
     }
     stubs["nltk"].data = MagicMock()
     stubs["nltk"].data.find = MagicMock(return_value=True)
@@ -65,6 +66,10 @@ def _stub_modules():
 
 
 _stub_modules()
+
+# Force clean reimport so psycopg2 stub is in place
+if "spark.stream_processor" in sys.modules:
+    del sys.modules["spark.stream_processor"]
 
 import spark.stream_processor as sp
 
@@ -292,6 +297,12 @@ class TestStageCBatch(unittest.TestCase):
 
     def setUp(self):
         sp._window_history.clear()
+        # Patch cluster context fetch so tests don't need a live DB
+        self._cluster_patch = patch.object(sp, "_fetch_cluster_context", return_value="[]")
+        self._cluster_patch.start()
+
+    def tearDown(self):
+        self._cluster_patch.stop()
 
     def _run(self, history_counts, spike_count, scope_id=None):
         """Run batches and capture write/kafka calls."""

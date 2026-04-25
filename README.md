@@ -1,12 +1,12 @@
 # Developer Ecosystem Issue Spike Radar
 
-A real-time streaming pipeline that monitors major open-source GitHub repositories for unusual spikes in developer activity. The system ingests raw events from the GitHub API, processes them through Apache Spark Structured Streaming, detects statistical anomalies using z-score analysis, and surfaces alerts through a Grafana dashboard with AI-generated incident summaries.
+A real-time streaming pipeline that monitors major open-source GitHub repositories for unusual spikes in developer activity. The system ingests raw events from the GitHub API, processes them through Apache Spark Structured Streaming across three stages (normalization, TF-IDF clustering, and z-score spike detection), persists results in PostgreSQL, and surfaces alerts through a Grafana dashboard with AI-generated incident summaries and LLM-labeled topic clusters.
 
 ---
 
 ## Overview
 
-Large open-source projects receive thousands of issues, comments, and events daily. Sudden spikes in this activity often signal a critical bug, a breaking release, or a surge in community interest. This pipeline detects those spikes automatically, classifies their severity, and generates a plain-language explanation of what caused them.
+Large open-source projects receive thousands of issues, comments, and events daily. Sudden spikes in this activity often signal a critical bug, a breaking release, or a surge in community interest. This pipeline detects those spikes automatically, classifies their severity, identifies the dominant topic driving the spike using text clustering, and generates a plain-language explanation of what caused it.
 
 The pipeline runs entirely in Docker and processes data in near real-time with a 10-second micro-batch interval.
 
@@ -15,7 +15,7 @@ The pipeline runs entirely in Docker and processes data in near real-time with a
 ## System Architecture
 
 ```
-GitHub API  (12 repositories)
+GitHub API  (11 repositories)
       |
       v
 GitHub Collector  ──────────────────────────────────────────────────
@@ -34,16 +34,17 @@ Spark Structured Streaming                                           |
            --> normalized_events (Kafka)                             |
                                                                      |
   Stage B  TF-IDF Clustering                                         |
-           HashingTF + IDF, cosine similarity assignment             |
-           inactivity-based finalization                             |
-           --> clusters, cluster_members                             |
+           HashingTF + IDF, cosine similarity (threshold 0.75)       |
+           per-repo sampling (500 records/scope), batch finalization |
+           --> clusters (with cluster_label), cluster_members        |
            --> processed_clusters (Kafka)                            |
                                                                      |
   Stage C  Spike Detection                                           |
            rolling mean + std, effective_std floor                   |
            z-score threshold: mean + 3 * effective_std               |
+           cluster context join at alert time                        |
            severity: low / medium / high                             |
-           --> anomalies, source_metrics                             |
+           --> anomalies (with cluster_context), source_metrics      |
            --> alert_events (Kafka)                                  |
       |                                                              |
       v                                                              |
@@ -53,7 +54,10 @@ PostgreSQL  <──────────────────────�
       |
       v
 LLM Summarizer  (Groq LLaMA 3)
-  reads anomalies --> generates plain-text summary --> llm_summaries
+  Thread 1: reads anomalies --> window-scoped content fetch
+            --> 2-sentence incident summary --> llm_summaries
+  Thread 2: reads unlabeled clusters --> member title sample
+            --> 6-10 word cluster label --> clusters.cluster_label
       |
       v
 Grafana Dashboard  (30-second auto-refresh)
@@ -83,17 +87,55 @@ Grafana Dashboard  (30-second auto-refresh)
 
 ## Spike Detection Logic
 
-Stage C maintains a rolling window history per (source\_type, scope\_id) pair. For each new 5-minute window:
+Stage C maintains a rolling window history per `(source_type, scope_id)` pair. For each new 5-minute window:
 
-1. Requires at least 3 preceding windows before evaluating.
-2. Computes rolling mean and standard deviation over the lookback window (default 12).
-3. Applies an effective standard deviation floor: `max(real_std, max(1.0, mean * 0.10))` to prevent inflated z-scores on flat baselines.
+1. Requires at least 3 preceding windows before evaluating (cold start protection).
+2. Computes rolling mean and standard deviation over the lookback window (default 12 windows).
+3. Applies an effective standard deviation floor: `max(real_std, max(1.0, mean * 0.10))` to prevent inflated z-scores on flat baselines where real_std approaches zero.
 4. Triggers an alert when `event_count > mean + 3 * effective_std`.
 5. Computes z-score: `(event_count - mean) / effective_std`.
-6. Classifies severity:
-   - Low: z in [3.0, 4.5)
-   - Medium: z in [4.5, 7.0)
-   - High: z >= 7.0
+6. Classifies severity. Bands start at the detection threshold (z=3.0) so every alert receives a meaningful label:
+   - Low: z in [3.0, 4.5) — just crossed the threshold
+   - Medium: z in [4.5, 7.0) — clearly abnormal
+   - High: z >= 7.0 — severe, needs immediate attention
+7. Queries the clusters table to find which topic cluster dominated the spike window and stores it as `cluster_context` in the anomaly record.
+
+---
+
+## TF-IDF Clustering
+
+Stage B groups similar issues and comments together using TF-IDF vectorization and cosine similarity:
+
+1. Each normalized text record is tokenized and transformed by HashingTF (2^18 features).
+2. An IDF model is fitted on the batch and applied to produce TF-IDF vectors.
+3. Records are grouped by `(source_type, scope_id)`. Each record's vector is compared against existing cluster representatives using cosine similarity.
+4. Records with similarity >= 0.75 join the nearest cluster. Others start a new cluster.
+5. Clusters inactive for `CLUSTER_INACTIVITY_TIMEOUT_SECS` are finalized and written to PostgreSQL.
+6. To prevent OOM on large catch-up batches, Stage B samples up to 500 records per scope per batch using a window function.
+7. Batch 0 (historical catch-up) force-finalizes all clusters immediately.
+
+The LLM Summarizer runs a background thread that generates short human-readable labels (6-10 words) for clusters with 5+ members by sending a sample of member titles to Groq LLaMA 3.
+
+---
+
+## Stage B to Stage C Connection
+
+When a spike alert is generated, Stage C queries the clusters table to find which cluster the spiking records belong to. This connects the two stages:
+
+- Stage C answers: *something unusual happened at this time for this repo*
+- Stage B answers: *those records were about this specific topic*
+
+The Grafana dashboard shows this as the `dominant_topic` column in the Spike Alert Feed, derived by joining `anomalies` → `normalized_events` → `cluster_members` → `clusters` at query time.
+
+---
+
+## LLM Summarization
+
+The LLM Summarizer runs two concurrent tasks:
+
+**Incident summaries:** For each new spike alert, fetches issue titles and comment snippets from the spike window specifically (not the whole repo history), then calls Groq LLaMA 3 to produce a 2-sentence plain-English explanation. The first sentence names the specific feature or bug. The second sentence explains why activity spiked.
+
+**Cluster labels:** For each cluster with 5+ members and no label yet, fetches a sample of member titles and calls Groq to produce a 6-10 word descriptive label such as `"Copilot Chat model and feature issues"` or `"React Compiler memoization and closure bugs"`. Labels are stored in `clusters.cluster_label` and used in both the Topic Clusters panel and the Spike Alert Feed.
 
 ---
 
@@ -120,7 +162,7 @@ cp .env.example .env
 docker-compose up -d
 ```
 
-Dependency ordering is enforced via `depends_on` health checks. PostgreSQL and Kafka initialise first, followed by the collector and Spark processor, then Grafana.
+Dependency ordering is enforced via `depends_on` health checks. PostgreSQL and Kafka initialise first, followed by the collector and Spark processor, then Grafana and pgAdmin.
 
 To rebuild only the Spark processor after a code change without losing data:
 
@@ -136,9 +178,9 @@ docker-compose up -d --build spark_processor
 |---|---|---|
 | `kafka` | 9092 | Apache Kafka 4.1.2 in KRaft mode |
 | `postgres` | 5432 | PostgreSQL 16, persistent via named volume |
-| `github_collector` | — | GitHub REST API collector |
-| `spark_processor` | — | Spark Structured Streaming, all three stages |
-| `llm_summarizer` | — | Groq LLaMA 3 summarization service |
+| `github_collector` | — | GitHub REST API collector, 1-hour cycle |
+| `spark_processor` | — | Spark Structured Streaming, Stages A/B/C |
+| `llm_summarizer` | — | Groq LLaMA 3 summarization + cluster labeling |
 | `grafana` | 3000 | Dashboard — http://localhost:3000 |
 | `pgadmin` | 5050 | Database browser — http://localhost:5050 |
 
@@ -162,9 +204,9 @@ docker-compose up -d --build spark_processor
 | Variable | Default | Description |
 |---|---|---|
 | `GITHUB_TOKEN` | — | GitHub Personal Access Token (required) |
-| `GROQ_API_KEY` | — | Groq API key for LLM summarization (required) |
+| `GROQ_API_KEY` | — | Groq API key for LLM summarization and cluster labeling (required) |
 | `SPIKE_LOOKBACK_WINDOWS` | 12 | Preceding windows used for rolling statistics |
-| `CLUSTER_INACTIVITY_TIMEOUT_SECS` | 300 | Seconds before an inactive cluster is written to DB |
+| `CLUSTER_INACTIVITY_TIMEOUT_SECS` | 10 | Seconds before an inactive cluster is written to DB |
 | `MAX_ACTIVE_CLUSTERS` | 10000 | Maximum clusters held in Spark memory |
 | `ENABLE_REDDIT` | false | Enable Reddit data collection |
 
@@ -186,11 +228,11 @@ Key tables:
 |---|---|
 | `raw_events` | Every ingested event before normalization |
 | `normalized_events` | Cleaned text with extracted entities |
-| `clusters` | Finalized TF-IDF text clusters |
+| `clusters` | Finalized TF-IDF text clusters with LLM-generated labels |
 | `cluster_members` | Individual records assigned to each cluster |
-| `anomalies` | Detected spike alerts with z-score and severity |
+| `anomalies` | Detected spike alerts with z-score, severity, and cluster context |
 | `source_metrics` | 5-minute windowed event counts per scope |
-| `llm_summaries` | AI-generated summaries for each alert |
+| `llm_summaries` | AI-generated incident summaries for each alert |
 
 ---
 
@@ -198,17 +240,22 @@ Key tables:
 
 Open http://localhost:3000. Default credentials: `admin` / `admin`. Change the password after first login if deploying beyond a local environment.
 
-The dashboard refreshes every 30 seconds and is scoped to the last 7 days by default. Use the time picker in the top right to zoom into any window.
+The dashboard refreshes every 30 seconds and is scoped to the last 7 days by default. All panels respond to the time picker in the top right.
 
 Panels:
 
-- Raw event volume and normalized event counts (stat panels)
-- Events over time by source type (time series)
-- Events by repository (bar chart)
-- Issue vs Comment vs Event breakdown (pie chart)
-- Spike Alert Feed — sortable by z-score, with severity colour coding
-- AI Summaries from Groq LLaMA 3
-- 5-minute spike windows
+| Panel | What it shows |
+|---|---|
+| Raw Events / Normalized Events | Pipeline health — ingestion and normalization counts |
+| Spike Alerts | Number of detected anomalies in the time window |
+| Active Repos | Repositories actively sending data |
+| Events Over Time | Hourly activity volume by source type |
+| Events by Repository | Which repos are most active |
+| Issue vs Comment vs Event | Activity type breakdown |
+| Spike Alert Feed | All detected spikes sorted by z-score, with severity colour coding, dominant topic (from clustering), and GitHub links |
+| AI Summaries | Groq LLaMA 3 incident summaries scoped to the spike window |
+| 5-Minute Spike Windows | Individual detection windows sorted by spike score |
+| Topic Clusters | LLM-labeled recurring topic groups with member counts |
 
 Severity colour coding applied consistently across all panels:
 
@@ -258,12 +305,17 @@ python3 -m pytest tests/ -v
 │   └── provisioning/
 │       ├── dashboards/      # Dashboard JSON and provider config
 │       └── datasources/     # PostgreSQL datasource config
-├── llm_summarizer/          # Groq LLaMA 3 summarization service
+├── llm_summarizer/
+│   ├── llm_summarizer.py    # Incident summary generation
+│   └── cluster_labeler.py   # Background cluster label generation
 ├── spark/
 │   └── stream_processor.py  # All three Spark streaming stages
 ├── tests/
 │   ├── integration/         # Smoke tests for project structure
 │   └── unit/                # Unit tests for all pipeline logic
+├── reports/
+│   ├── generate_report_figures.py   # Figures 1-8 and Tables 1-4
+│   └── generate_extra_figures.py    # Figures 9-14 and Tables 5-8
 ├── .env.example             # Environment variable template
 ├── docker-compose.yml       # Full stack definition
 └── README.md

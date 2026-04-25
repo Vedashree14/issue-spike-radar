@@ -435,7 +435,9 @@ def process_stage_a_batch(batch_df, batch_id):
     )
 
     # ---- Publish to normalized_events Kafka topic ----
-    publish_df_to_kafka(valid_df, TOPIC_NORMALIZED_EVENTS, KAFKA_BOOTSTRAP_SERVERS)
+    # Must publish normalized_text (not normalized_body) so Stage B and Stage C
+    # can read the correct field name from the NORMALIZED_EVENTS_SCHEMA
+    publish_df_to_kafka(normalized_df, TOPIC_NORMALIZED_EVENTS, KAFKA_BOOTSTRAP_SERVERS)
 
     logger.info(
         "Batch %d processed: %d valid records written",
@@ -625,7 +627,8 @@ NORMALIZED_EVENTS_SCHEMA = StructType([
     StructField("record_id", StringType(), True),
     StructField("scope_id", StringType(), True),
     StructField("title", StringType(), True),
-    StructField("normalized_text", StringType(), True),
+    StructField("normalized_text", StringType(), True),   # new field name
+    StructField("normalized_body", StringType(), True),   # old field name (backward compat)
     StructField("entities", StringType(), True),
     StructField("created_at", StringType(), True),
     StructField("processed_at", StringType(), True),
@@ -757,14 +760,7 @@ def cluster_records(key, records, state):
 def process_stage_b_batch(batch_df, batch_id):
     """
     foreachBatch handler for Stage B.
-    1. Tokenize normalized_text.
-    2. Apply HashingTF.
-    3. Fit/apply IDF (bootstrap + refresh logic).
-    4. Add tfidf_vector column.
-    5. Group by (source_type, scope_id) and apply cluster_records.
-    6. Write finalized clusters to clusters table via JDBC.
-    7. Write cluster member associations to cluster_members table via JDBC.
-    8. Publish cluster summaries to processed_clusters Kafka topic.
+    Processes up to 5000 records per batch to avoid OOM on large catch-up batches.
     """
     global _idf_model, _idf_batch_counter
 
@@ -772,49 +768,61 @@ def process_stage_b_batch(batch_df, batch_id):
         logger.info("Stage B batch %d is empty — skipping", batch_id)
         return
 
-    from pyspark.sql.functions import udf as spark_udf
-    from pyspark.sql.types import ArrayType
+    try:
+        from pyspark.sql.functions import udf as spark_udf, coalesce
+        from pyspark.sql.types import ArrayType
 
-    # Tokenize: split normalized_text on whitespace
-    tokenize_udf = spark_udf(
-        lambda text: text.split() if text else [],
-        ArrayType(StringType()),
-    )
-    tokenized_df = batch_df.withColumn("tokens", tokenize_udf(col("normalized_text")))
+        # Handle both old messages (normalized_body) and new messages (normalized_text)
+        if "normalized_body" in batch_df.columns:
+            batch_df = batch_df.withColumn(
+                "normalized_text",
+                coalesce(col("normalized_text"), col("normalized_body"))
+            )
 
-    # Apply HashingTF
-    hashing_tf = HashingTF(numFeatures=2 ** 18, inputCol="tokens", outputCol="tf_features")
-    tf_df = hashing_tf.transform(tokenized_df)
+        # Sample evenly across scopes to avoid one large repo dominating the batch
+        # and causing OOM. Take up to 500 records per (source_type, scope_id) pair.
+        from pyspark.sql.functions import row_number
+        from pyspark.sql.window import Window
+        w = Window.partitionBy("source_type", "scope_id").orderBy("created_at")
+        batch_df = batch_df.withColumn("_rn", row_number().over(w)) \
+                           .filter(col("_rn") <= 500) \
+                           .drop("_rn")
 
-    # Fit or reuse IDF model
-    _idf_batch_counter += 1
-    if _idf_model is None or _idf_batch_counter % IDF_REFRESH_INTERVAL == 0:
-        idf = IDF(inputCol="tf_features", outputCol="tfidf_vector")
-        _idf_model = idf.fit(tf_df)
-        logger.info("Stage B batch %d: IDF model (re)fitted", batch_id)
+        # Tokenize: split normalized_text on whitespace
+        tokenize_udf = spark_udf(
+            lambda text: text.split() if text else [],
+            ArrayType(StringType()),
+        )
+        tokenized_df = batch_df.withColumn("tokens", tokenize_udf(col("normalized_text")))
 
-    tfidf_df = _idf_model.transform(tf_df)
+        # Apply HashingTF
+        hashing_tf = HashingTF(numFeatures=2 ** 18, inputCol="tokens", outputCol="tf_features")
+        tf_df = hashing_tf.transform(tokenized_df)
 
-    # Select columns needed for clustering
-    records_df = tfidf_df.select(
-        col("source_type"),
-        col("scope_id"),
-        col("record_id"),
-        col("source"),
-        col("normalized_text"),
-        col("tfidf_vector"),
-        col("created_at"),
-    )
+        # Fit or reuse IDF model
+        _idf_batch_counter += 1
+        if _idf_model is None or _idf_batch_counter % IDF_REFRESH_INTERVAL == 0:
+            idf = IDF(inputCol="tf_features", outputCol="tfidf_vector")
+            _idf_model = idf.fit(tf_df)
+            logger.info("Stage B batch %d: IDF model (re)fitted", batch_id)
 
-    # Apply flatMapGroupsWithState via groupBy + applyInPandas-style
-    # For static batch DataFrames in foreachBatch, use groupBy + flatMap pattern
-    from pyspark.sql.functions import collect_list, struct
+        tfidf_df = _idf_model.transform(tf_df)
 
-    # Collect records per (source_type, scope_id) group and apply clustering
-    # Use a stateless approach within the batch: group and process
-    # Note: true stateful streaming uses flatMapGroupsWithState on a streaming DF;
-    # within foreachBatch we simulate it using a module-level state dict.
-    _apply_clustering_to_batch(records_df, batch_id)
+        # Select columns needed for clustering
+        records_df = tfidf_df.select(
+            col("source_type"),
+            col("scope_id"),
+            col("record_id"),
+            col("source"),
+            col("normalized_text"),
+            col("tfidf_vector"),
+            col("created_at"),
+        )
+
+        _apply_clustering_to_batch(records_df, batch_id)
+
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Stage B batch %d failed: %s", batch_id, exc, exc_info=True)
 
 
 # Module-level clustering state dict: key=(source_type, scope_id) -> list of cluster dicts
@@ -891,7 +899,7 @@ def _apply_clustering_to_batch(records_df, batch_id):
                 }
                 clusters.append(new_cluster)
 
-        # Finalize inactive clusters
+        # Finalize inactive clusters (those not seen within the inactivity timeout)
         active_clusters = []
         for cluster in clusters:
             if cluster["last_seen"] < cutoff:
@@ -967,6 +975,7 @@ def start_stage_b(spark: SparkSession):
         .option("subscribe", TOPIC_NORMALIZED_EVENTS)
         .option("startingOffsets", "earliest")
         .option("failOnDataLoss", "false")
+        .option("maxOffsetsPerTrigger", 2000)  # cap catch-up batch size to avoid OOM
         .load()
         .selectExpr("CAST(value AS STRING) AS json_value")
         .select(from_json(col("json_value"), NORMALIZED_EVENTS_SCHEMA).alias("d"))
@@ -1010,6 +1019,46 @@ def classify_severity(z_score: float) -> str:
     elif z_score >= 4.5:
         return "medium"
     return "low"
+
+
+def _fetch_cluster_context(scope_id: str, window_start_iso: str, window_end_iso: str) -> str:
+    """
+    Query PostgreSQL directly for clusters that were active during the spike window.
+    Returns a JSON string of top clusters by member_count, or '[]' on any failure.
+
+    This connects Stage B output to Stage C: when a spike fires, we look up
+    which topics were dominant in that window — a spike concentrated in one
+    cluster (coordinated problem) is more significant than one spread across many.
+    """
+    try:
+        import psycopg2  # noqa: PLC0415
+        conn = psycopg2.connect(
+            host=POSTGRES_HOST,
+            dbname=POSTGRES_DB,
+            user=POSTGRES_USER,
+            password=POSTGRES_PASSWORD,
+        )
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT representative_text, member_count
+                FROM clusters
+                WHERE source_scope = %s
+                  AND last_seen >= %s
+                  AND first_seen <= %s
+                ORDER BY member_count DESC
+                LIMIT 5
+            """, (scope_id, window_start_iso, window_end_iso))
+            rows = cur.fetchall()
+        conn.close()
+        if not rows:
+            return "[]"
+        return json.dumps([
+            {"topic": row[0][:120], "members": row[1]}
+            for row in rows
+        ])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not fetch cluster context for %s: %s", scope_id, exc)
+        return "[]"
 
 
 def process_stage_c_batch(batch_df, batch_id):
@@ -1091,6 +1140,14 @@ def process_stage_c_batch(batch_df, batch_id):
                 severity = classify_severity(z_score)
                 spike_score = z_score
 
+                # Fetch which clusters were active during this spike window
+                # This connects Stage B (what topics) to Stage C (how many events)
+                cluster_context = _fetch_cluster_context(
+                    scope_id,
+                    window_start.isoformat(),
+                    window_end.isoformat(),
+                )
+
                 alert_records.append({
                     "source_type": source_type,
                     "scope_id": scope_id,
@@ -1102,6 +1159,7 @@ def process_stage_c_batch(batch_df, batch_id):
                     "z_score": z_score,
                     "severity": severity,
                     "detected_at": now.isoformat(),
+                    "cluster_context": cluster_context,
                 })
 
         # Always record source_metrics for this window
